@@ -1,0 +1,38 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(//**/secrets.env*)",
+      "Read(//**/config.env*)",
+      "Read(//**/.env)",
+      "Read(//**/.env.*)",
+      "Read(//**/*.pem)",
+      "Read(~/.ssh/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.config/**)",
+      "Read(~/.git-credentials)",
+      "Read(~/.netrc)",
+      "Read(//etc/shadow)",
+      "Edit(//**/secrets.env*)",
+      "Edit(//**/.env)",
+      "Edit(~/.ssh/**)",
+      "Bash(*secrets.env*)",
+      "Bash(*.credentials*)",
+      "Bash(env:*)",
+      "Bash(printenv:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 __KIT__/guard/pretool_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# claude-task — run Claude Code headless from cron / scripts, safely, on a small server.
+#
+#   claude-task [ask|work|reply] "task description"
+#     ask   (default) read-only: Read/Grep/Glob + read-only shell. Analysis, diagnosis, planning.
+#     work            can also edit files and run python3 / git status|diff|log / systemctl restart.
+#     reply           file read/edit only, NO shell. For untrusted input (e.g. drafting an answer to an email).
+#
+# Guards (all modes):
+#   - single run at a time (flock)                    -> exit 3 when busy
+#   - minimum available RAM                           -> exit 4 when low
+#   - usage-limit hold until the real reset time      -> exit 5 (no process is started while the hold is active)
+#   - timeout (default 15 min, capped)                -> exit 124
+#   - memory cap via systemd-run scope (if available)
+#   - secret files denied + PreToolUse hook blocking destructive commands (guard/)
+#   - *_TOKEN / *_SECRET / *_KEY / *_PASSWORD ... env vars stripped before Claude starts
+#   - no MCP servers in headless runs (--strict-mcp-config)
+#
+# Config (environment):
+#   CUK_STATE_DIR     state + run logs            (default: ~/.local/state/claude-unattended-kit)
+#   CUK_WORKDIR       directory Claude runs in    (default: current directory)
+#   CUK_MIN_RAM_MB    required available RAM      (default: 350)
+#   CUK_TIMEOUT       seconds                     (default: 900, max CUK_MAX_TIMEOUT=2700)
+#   CUK_MEM_MAX       cgroup MemoryMax            (default: 500M; MemoryHigh = 85 %)
+#   CUK_PREAMBLE      text prepended to every task (default: short English instruction)
+#   CUK_KEEP_RUNS     run logs to keep            (default: 200)
+#   CUK_SOURCE        who triggered the run, shown in the preamble
+set -u
+KIT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+MODE="${1:-ask}"; shift || true
+TASK="${*:-}"
+[ -z "$TASK" ] && { echo "usage: claude-task [ask|work|reply] \"task\""; exit 2; }
+case "$MODE" in ask|work|reply) ;; *) TASK="$MODE $TASK"; MODE=ask ;; esac
+
+STATE="${CUK_STATE_DIR:-$HOME/.local/state/claude-unattended-kit}"
+RUNS="$STATE/runs"; mkdir -p "$RUNS"
+export CUK_STATE_DIR="$STATE"
+HOLD_PY="$KIT/bin/claude_hold.py"
+
+# 1. usage-limit hold: skip without spawning anything until the parsed reset time
+if until=$(python3 "$HOLD_PY" check); then :; else echo "paused: Claude usage limit, waiting until $until (UTC)"; exit 5; fi
+
+# 2. one run at a time
+exec 9>"$STATE/claude-task.lock"
+flock -n 9 || { echo "busy: another Claude run is in progress"; exit 3; }
+
+# 3. enough RAM
+need="${CUK_MIN_RAM_MB:-350}"
+avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+[ "$avail" -lt "$need" ] && { echo "low RAM: ${avail} MB available < ${need} MB"; exit 4; }
+
+READ_TOOLS='Read,Grep,Glob,Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(grep:*),Bash(find:*),Bash(wc:*),Bash(free:*),Bash(df:*),Bash(ps:*),Bash(systemctl status:*),Bash(systemctl is-active:*),Bash(journalctl:*),Bash(crontab -l:*),Bash(sqlite3:*)'
+WORK_TOOLS="$READ_TOOLS"',Edit,Write,Bash(python3:*),Bash(systemctl restart:*),Bash(systemctl daemon-reload:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(cp:*),Bash(mkdir:*)'
+REPLY_TOOLS='Read,Edit,Write'
+case "$MODE" in work) TOOLS="$WORK_TOOLS" ;; reply) TOOLS="$REPLY_TOOLS" ;; *) TOOLS="$READ_TOOLS" ;; esac
+
+# 4. guard settings with this kit's absolute hook path
+GUARD="$STATE/guard-settings.json"
+sed "s#__KIT__#$KIT#g" "$KIT/guard/settings.json" > "$GUARD"
+
+TS=$(date -u +%Y%m%d-%H%M%S)
+OUT="$RUNS/$TS-$MODE.md"
+PREAMBLE="${CUK_PREAMBLE:-This task was started automatically (mode: $MODE${CUK_SOURCE:+, source: $CUK_SOURCE}). Never print secrets. End with a short summary (max 15 lines).}"
+{ echo "# $TS ($MODE)"; echo; echo "**Task:** $TASK"; echo; } > "$OUT"
+
+TMO="${CUK_TIMEOUT:-900}"; MAXT="${CUK_MAX_TIMEOUT:-2700}"; [ "$TMO" -gt "$MAXT" ] 2>/dev/null && TMO=$MAXT
+
+# 5. credentials never reach the model's environment
+UNSET=()
+for v in $(compgen -e); do
+  case "$v" in CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY) ;;   # Claude's own login must survive
+    *_TOKEN|*_SECRET|*_API_KEY|*_KEY|*_PASSWORD|*_PASSPHRASE|*_PASS|CLAUDECODE|CLAUDE_CODE_SESSION_ID) UNSET+=(-u "$v") ;;
+  esac
+done
+
+# 6. memory cap (systemd scope when available) and lower OOM priority for this run
+WRAP=()
+MEM="${CUK_MEM_MAX:-500M}"
+if command -v systemd-run >/dev/null && systemd-run --quiet --scope true 2>/dev/null; then
+  num=${MEM%[MmGg]}; unit=${MEM#$num}
+  WRAP=(systemd-run --quiet --scope -p MemoryMax="$MEM" -p MemoryHigh="$((num * 85 / 100))$unit")
+fi
+command -v choom >/dev/null && WRAP+=(choom -n 300 --)
+
+cd "${CUK_WORKDIR:-$PWD}" || exit 1
+timeout "$TMO" "${WRAP[@]}" env "${UNSET[@]}" claude -p "$PREAMBLE
+
+TASK: $TASK" --allowedTools "$TOOLS" --settings "$GUARD" --strict-mcp-config --output-format text < /dev/null >> "$OUT" 2>&1
+rc=$?
+[ $rc -eq 124 ] && echo -e "\ntimeout after ${TMO}s" >> "$OUT"
+
+# 7. usage-limit message -> write a hold with the real reset time (exit 5, callers just skip)
+if [ $rc -ne 0 ] || [ "$(wc -c < "$OUT")" -lt 4000 ]; then
+  if hu=$(python3 "$HOLD_PY" detect "$OUT"); then :; else echo -e "\npaused: usage limit, hold until $hu (UTC)" >> "$OUT"; rc=5; fi
+fi
+
+ls -1t "$RUNS"/*.md 2>/dev/null | tail -n +"$(( ${CUK_KEEP_RUNS:-200} + 1 ))" | xargs -r rm -f
+tail -c 3500 "$OUT" | iconv -c -f UTF-8 -t UTF-8
+echo -e "\n[rc=$rc · full output: $OUT]"
+exit $rc

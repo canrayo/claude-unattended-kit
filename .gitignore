@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+runs/
+*.lock
+claude_hold.json
+.env
+*.env
